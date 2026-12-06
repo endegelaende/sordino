@@ -333,6 +333,9 @@ class NowPlayingApplet(Applet):
         self.windowStyle: Optional[str] = None
         self.selectedStyle: Optional[str] = None
         self.nowPlayingScreenStyles: List[Dict[str, Any]] = []
+        # Music Information / Lyrics pages that follow the last NP style
+        # in the tap cycle (see np_pages.py)
+        self._pages: Any = None
 
         # Title bar
         self.titleGroup: Any = None
@@ -741,6 +744,10 @@ class NowPlayingApplet(Applet):
             self.nowPlaying = now_playing
 
         self.replace_np_window()
+
+        # Keep an open Music Information / Lyrics page in step with the track
+        if self._pages is not None and self._pages.is_showing():
+            self._pages.refresh()
 
     def notify_playerPlaylistChange(self, player: Any) -> None:
         if player is not self.player:
@@ -1512,6 +1519,20 @@ class NowPlayingApplet(Applet):
                 lambda event=None: (self._update_all(), EVENT_UNUSED)[-1],  # type: ignore[func-returns-value]
             )
 
+        # A tap on any part of the screen that no button or slider
+        # handled (empty space, text, the artwork area of the text-only
+        # style) moves the tap cycle on: next Now Playing style, then the
+        # Music Information and Lyrics pages.  Without this the text-only
+        # style, which has no artwork to tap, was a dead end.
+        if hasattr(window, "addListener"):
+            from jive.ui.constants import EVENT_MOUSE_PRESS
+
+            def _background_tap(event: Any = None) -> int:
+                self.toggle_np_screen_style()
+                return int(EVENT_CONSUME)
+
+            window.addListener(int(EVENT_MOUSE_PRESS), _background_tap)
+
         def _show_playlist_action(*_a: Any, **_kw: Any) -> int:
             log.info("NowPlaying._show_playlist_action: called (go action)")
             if hasattr(window, "playSound"):
@@ -1645,10 +1666,38 @@ class NowPlayingApplet(Applet):
     # NP style toggling
     # ------------------------------------------------------------------
 
+    def _np_pages(self) -> Any:
+        if self._pages is None:
+            from jive.applets.NowPlaying.np_pages import NowPlayingPages
+
+            self._pages = NowPlayingPages(self)
+        return self._pages
+
+    def select_first_np_style(self) -> None:
+        """Switch to the first enabled NP style (end of the tap cycle)."""
+        enabled = [v for v in self.nowPlayingScreenStyles if v.get("enabled")]
+        if not enabled or self.selectedStyle == enabled[0]["style"]:
+            return
+        self.selectedStyle = enabled[0]["style"]
+        settings = self.get_settings() or {}
+        settings["selectedStyle"] = self.selectedStyle
+        self.store_settings()
+        self.replace_np_window(no_trans=True)
+
     def toggle_np_screen_style(self) -> None:
-        """Cycle to the next enabled NP screen style."""
+        """Cycle to the next enabled NP screen style.
+
+        After the last enabled style the cycle continues with the Music
+        Information and Lyrics pages, then wraps to the first style.
+        """
         enabled = [v for v in self.nowPlayingScreenStyles if v.get("enabled")]
         if not enabled:
+            return
+
+        if self.selectedStyle == enabled[-1]["style"] or len(enabled) == 1:
+            from jive.applets.NowPlaying.np_pages import PAGE_INFO
+
+            self._np_pages().show(PAGE_INFO)
             return
 
         for i, v in enumerate(enabled):

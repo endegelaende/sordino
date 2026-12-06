@@ -607,6 +607,14 @@ class Textarea(Widget):
     def draw(self, surface: Surface, layer: int = LAYER_ALL) -> None:
         draw_layer = layer & self._layer
 
+        # The C original re-runs layout whenever set_bounds changes the
+        # size; Sordino's Widget.set_bounds does not.  If we were laid out
+        # before our final width was known (e.g. added to an already
+        # visible window), the text was wrapped for width 0 and newlines
+        # were ignored.  Re-wrap now that the real width is known.
+        if self._font is not None and self._line_width != self.get_bounds()[2]:
+            self._layout()
+
         if not draw_layer or self.num_lines == 0:
             return
 
@@ -659,6 +667,15 @@ class Textarea(Widget):
                     y += self.line_height
                     continue
 
+                # pygame.freetype crops rendered text to the glyphs while
+                # the C original (SDL_ttf) rendered from the ascent line,
+                # which the y maths above assumes.  Shift to compensate.
+                glyph_shift = 0
+                try:
+                    glyph_shift = int(self._font.ascend()) - self._font.glyph_top(line_text)
+                except Exception:
+                    glyph_shift = 0
+
                 # Compute x position based on alignment
                 x = bx + pl
                 align = self._align
@@ -672,18 +689,16 @@ class Textarea(Widget):
 
                     sh_surf = self._font.render(line_text, self._sh)
                     if sh_surf is not None:
-                        if not isinstance(sh_surf, SurfaceClass):
-                            sh_surf = SurfaceClass(sh_surf)  # type: ignore[assignment]
-                        surface.blit(sh_surf, x + 1, y + 1)  # type: ignore[arg-type]
+                        sh_surf_j = sh_surf if isinstance(sh_surf, SurfaceClass) else SurfaceClass(sh_surf)
+                        sh_surf_j.blit(surface, x + 1, y + 1 + glyph_shift)
 
                 # Foreground text
                 from jive.ui.surface import Surface as SurfaceClass
 
                 fg_surf = self._font.render(line_text, self._fg)
                 if fg_surf is not None:
-                    if not isinstance(fg_surf, SurfaceClass):
-                        fg_surf = SurfaceClass(fg_surf)  # type: ignore[assignment]
-                    surface.blit(fg_surf, x, y)  # type: ignore[arg-type]
+                    fg_surf_j = fg_surf if isinstance(fg_surf, SurfaceClass) else SurfaceClass(fg_surf)
+                    fg_surf_j.blit(surface, x, y + glyph_shift)
 
                 y += self.line_height
 

@@ -1448,12 +1448,11 @@ class Menu(Widget):
 
             txt_surf = self._font.render(self.accel_key, self._fg)
             if txt_surf is not None:
-                if not isinstance(txt_surf, SurfaceClass):
-                    txt_surf = SurfaceClass(txt_surf)  # type: ignore[assignment]
-                tw, th = txt_surf.get_size()
+                txt_surf_j = txt_surf if isinstance(txt_surf, SurfaceClass) else SurfaceClass(txt_surf)
+                tw, th = txt_surf_j.get_size()
                 x = (bx + bw - tw) // 2
                 y = (by + bh - th) // 2
-                surface.blit(txt_surf, x, y)  # type: ignore[arg-type]
+                txt_surf_j.blit(surface, x, y)
 
         # Draw header widget
         if self.header_widget is not None and hasattr(self.header_widget, "draw"):
