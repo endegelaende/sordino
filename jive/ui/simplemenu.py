@@ -117,11 +117,25 @@ def item_comparator_weight_alpha(a: MenuItem, b: MenuItem) -> int:
     int
         Negative if *a* < *b*, zero if equal, positive if *a* > *b*.
     """
-    wa = a.get("weight", 1)
-    wb = b.get("weight", 1)
+    wa = _num(a.get("weight", 1), 1.0)
+    wb = _num(b.get("weight", 1), 1.0)
     if wa != wb:
         return -1 if wa < wb else 1
     return item_comparator_alpha(a, b)
+
+
+def _num(value: Any, default: float) -> float:
+    """Coerce a menu weight/rank to a number.
+
+    Servers and plugins (e.g. Extended Browse Modes) sometimes send
+    weights as strings such as ``"10"``; comparing those with integer
+    defaults raised TypeError and the items were dropped from the menu.
+    Lua's comparison coerced them implicitly.
+    """
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
 
 
 def item_comparator_complex_weight_alpha(a: MenuItem, b: MenuItem) -> int:
@@ -189,8 +203,8 @@ def item_comparator_rank(a: MenuItem, b: MenuItem) -> int:
     int
         Negative if *a* < *b*, zero if equal, positive if *a* > *b*.
     """
-    ra = a.get("rank", 999999)
-    rb = b.get("rank", 999999)
+    ra = _num(a.get("rank", 999999), 999999.0)
+    rb = _num(b.get("rank", 999999), 999999.0)
     if ra != rb:
         return -1 if ra < rb else 1
     return 0
@@ -811,6 +825,80 @@ class SimpleMenu(Menu):
     # ------------------------------------------------------------------
     # Representation
     # ------------------------------------------------------------------
+
+    # ------------------------------------------------------------------
+    # Header widget (SimpleMenu.lua setHeaderWidget / _layout)
+    # ------------------------------------------------------------------
+
+    def set_header_widget(self, widget: Any) -> None:
+        """Show *widget* (usually a Textarea) above the menu items.
+
+        As in the Lua original, room is made by inserting blank
+        "virtual" items at the top of the list, so the header scrolls
+        together with the items instead of being drawn over them.
+        """
+        if widget is not None:
+            if hasattr(widget, "is_header_widget"):
+                widget.is_header_widget = True
+            widget.parent = self
+        else:
+            self._remove_header_items()
+            self.virtual_item_count = 0
+        self.header_widget = widget
+        self.re_layout()
+
+    setHeaderWidget = set_header_widget
+
+    def _remove_header_items(self) -> None:
+        for item in [
+            i for i in self._items if isinstance(i, dict) and i.get("isHeaderItem")
+        ]:
+            self.remove_item(item)
+
+    def _layout(self) -> None:
+        hw = self.header_widget
+        if hw is not None and self.item_height > 0:
+            from jive.ui.constants import WH_FILL
+
+            # Wrap the header at its real width before measuring it; its
+            # height depends on how many lines the text wraps to.
+            _px, _py, pw, _ph = hw.get_preferred_bounds()
+            if pw is not None and pw != WH_FILL and pw > 0 and hw.get_bounds()[2] != pw:
+                hw.set_bounds(w=pw)
+                if hasattr(hw, "_layout"):
+                    hw._layout()
+            _px, _py, _pw, widget_height = hw.get_preferred_bounds()
+
+            if widget_height:
+                count = -(-int(widget_height) // self.item_height)  # ceil
+                if count != self.virtual_item_count:
+                    self._remove_header_items()
+                    self.virtual_item_count = count
+                    for i in range(count):
+                        self.insert_item(
+                            {
+                                "id": f"_HEADER_{i + 1}",
+                                "text": "",
+                                "style": "item_blank",
+                                "isHeaderItem": True,
+                            },
+                            1,
+                        )
+                self.header_widget_height = count * self.item_height
+
+                # Select the first real item rather than a blank one
+                if (self.selected is None or self.selected <= count) and self.list_size > count:
+                    self.selected = count + 1
+
+        super()._layout()
+
+        # Scroll the header with the list (Lua: setPixelOffsetY /
+        # handleMenuHeaderWidgetScrollBy).
+        if hw is not None and self.item_height > 0:
+            hx, hy, hw_w, hw_h = hw.get_bounds()
+            bx, by, _bw, _bh = self.get_bounds()
+            scrolled = (self.top_item - 1) * self.item_height
+            hw.set_bounds(y=by + hw.get_border()[1] - scrolled)
 
     def __repr__(self) -> str:
         sel = self.selected or 0

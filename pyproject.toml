@@ -33,6 +33,9 @@ classifiers = [
 
 dependencies = [
     "pygame-ce>=2.5.0",
+    # Arabic/Hebrew: join letters and lay out right-to-left (jive/ui/font.py)
+    "arabic-reshaper>=3.0",
+    "python-bidi>=0.4",
 ]
 
 [project.optional-dependencies]

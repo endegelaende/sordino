@@ -539,6 +539,24 @@ class Textinput(Widget):
         "last_number_letter_key_code",
         "up_handles_cursor",
         "locked",
+        # skin properties (jive_textinput.c)
+        "_font",
+        "_cursor_font",
+        "_wheel_font",
+        "_fg",
+        "_sh",
+        "_is_sh",
+        "_wh",
+        "_cursor_color",
+        "_bg_tile",
+        "_wheel_tile",
+        "_wheel_mask_tile",
+        "_cursor_tile",
+        "_enter_tile",
+        "_char_height",
+        "_wheel_char_height",
+        "_char_offset_y",
+        "_wheel_char_offset_y",
     )
 
     def __init__(
@@ -554,6 +572,25 @@ class Textinput(Widget):
             raise ValueError("value must not be None")
 
         super().__init__(style)
+
+        # Skin properties, filled in by _skin()
+        self._font: Any = None
+        self._cursor_font: Any = None
+        self._wheel_font: Any = None
+        self._fg: int = 0x000000FF
+        self._sh: int = 0xFFFFFFFF
+        self._is_sh: bool = False
+        self._wh: int = 0xFFFFFFFF
+        self._cursor_color: int = 0x000000FF
+        self._bg_tile: Any = None
+        self._wheel_tile: Any = None
+        self._wheel_mask_tile: Any = None
+        self._cursor_tile: Any = None
+        self._enter_tile: Any = None
+        self._char_height: int = 0
+        self._wheel_char_height: int = 1
+        self._char_offset_y: int = 0
+        self._wheel_char_offset_y: int = 0
 
         self.cursor: int = 1
         self.indent: int = 0
@@ -1292,6 +1329,267 @@ class Textinput(Widget):
                 return self._go_to_end_action()
 
         return int(EVENT_UNUSED)
+
+    # ==================================================================
+    # Skin / layout / draw  (port of jive_textinput.c)
+    # ==================================================================
+
+    def _widget_pack(self) -> None:
+        """Read common widget style properties (``jive_widget_pack``)."""
+        from jive.ui.constants import LAYER_CONTENT, WH_NIL, XY_NIL
+        from jive.ui.style import style_insets, style_int
+
+        sx = style_int(self, "x", XY_NIL)
+        sy = style_int(self, "y", XY_NIL)
+        sw = style_int(self, "w", WH_NIL)
+        sh = style_int(self, "h", WH_NIL)
+        self.preferred_bounds[0] = None if sx == XY_NIL else sx
+        self.preferred_bounds[1] = None if sy == XY_NIL else sy
+        self.preferred_bounds[2] = None if sw == WH_NIL else sw
+        self.preferred_bounds[3] = None if sh == WH_NIL else sh
+
+        pad = style_insets(self, "padding", [0, 0, 0, 0])
+        self.padding[:] = pad[:4] if len(pad) >= 4 else pad + [0] * (4 - len(pad))
+        bdr = style_insets(self, "border", [0, 0, 0, 0])
+        self.border[:] = bdr[:4] if len(bdr) >= 4 else bdr + [0] * (4 - len(bdr))
+
+        self._layer = style_int(self, "layer", int(LAYER_CONTENT))
+        self._z_order = style_int(self, "zOrder", 0)
+        self._hidden = bool(style_int(self, "hidden", 0))
+
+    def _skin(self) -> None:
+        """Apply skin parameters (``jiveL_textinput_skin``)."""
+        from jive.ui.style import style_color, style_font, style_int, style_tile
+
+        self._widget_pack()
+
+        self._font = style_font(self, "font")
+        self._cursor_font = style_font(self, "cursorFont") or self._font
+        self._wheel_font = style_font(self, "wheelFont") or self._font
+        self._fg, _ = style_color(self, "fg", 0x000000FF)
+        self._sh, sh_set = style_color(self, "sh", 0xFFFFFFFF)
+        self._is_sh = bool(sh_set)
+        self._wh, _ = style_color(self, "wh", 0xFFFFFFFF)
+        self._cursor_color, _ = style_color(self, "cursorColor", 0x000000FF)
+
+        self._bg_tile = style_tile(self, "bgImg", None)
+        self._wheel_tile = style_tile(self, "wheelImg", None)
+        self._wheel_mask_tile = style_tile(self, "wheelMask", None)
+        self._cursor_tile = style_tile(self, "cursorImg", None)
+        self._enter_tile = style_tile(self, "enterImg", None)
+
+        font_h = self._font.height() if self._font is not None else 0
+        self._char_height = style_int(self, "charHeight", font_h)
+        self._wheel_char_height = max(1, style_int(self, "wheelCharHeight", font_h))
+        self._char_offset_y = style_int(self, "charOffsetY", 0)
+        self._wheel_char_offset_y = style_int(self, "wheelCharOffsetY", 0)
+
+    def _layout(self) -> None:
+        """Nothing to lay out (``jiveL_textinput_layout``)."""
+        pass
+
+    def get_preferred_bounds(
+        self,
+    ) -> Tuple[Optional[int], Optional[int], Optional[int], Optional[int]]:
+        """Fill the available width unless the skin sets one.
+
+        Mirrors ``jiveL_textinput_get_preferred_bounds``: without this a
+        textinput inside a Group is laid out with zero width.
+        """
+        from jive.ui.constants import WH_FILL
+
+        self.check_skin()
+        pb = self.preferred_bounds
+        x = pb[0] if pb[0] is not None else 0
+        y = pb[1] if pb[1] is not None else 0
+        w = pb[2] if pb[2] is not None else WH_FILL
+        return x, y, w, pb[3]
+
+    getPreferredBounds = get_preferred_bounds
+
+    @staticmethod
+    def _blit_text(font: Any, color: int, text: str, surface: Any, x: int, y: int) -> None:
+        if not text or font is None:
+            return
+        raw = font.render(text, color)
+        if raw is None:
+            return
+        from jive.ui.surface import Surface
+
+        # pygame.freetype crops the rendered text to the glyphs, while the
+        # C original (SDL_ttf) rendered from the font's ascent line.  Shift
+        # down by the difference so the C positioning maths still applies.
+        shift = 0
+        try:
+            shift = int(font.ascend()) - int(font.glyph_top(text))
+        except Exception:
+            shift = 0
+        Surface(raw).blit(surface, int(x), int(y) + shift)
+
+    def draw(self, surface: Any, layer: int = 0xFF) -> None:
+        """Paint the text, cursor and character wheel (``jiveL_textinput_draw``)."""
+        self.check_skin()
+        font = getattr(self, "_font", None)
+        if font is None:
+            return
+        cursor_font = self._cursor_font
+        wheel_font = self._wheel_font
+        draw_layer = layer & self._layer
+
+        full_text = str(self.value) if self.value is not None else ""
+        cursor = int(self.cursor)
+        cursor_width = min(int(self.cursor_width), len(full_text))
+        if cursor_width == 0:
+            cursor -= 1
+
+        indent = max(0, min(int(self.indent), len(full_text)))
+        text = full_text[indent:]
+        cursor -= indent
+
+        bx, by, bw, bh = self.get_bounds()
+        pl, pt, pr, pb = self.get_padding()
+
+        text_h = self._char_height
+        text_x = bx + pl
+        text_y = by + pt + ((bh - pt - pb - text_h) // 2)
+        text_cy = text_y + (self._char_height // 2)
+        text_w = bw - pl - pr
+
+        if self._cursor_tile is not None:
+            cursor_w, cursor_h = self._cursor_tile.get_min_size()
+        else:
+            cursor_w, cursor_h = 0, 0
+
+        def measure(t: str, c: int) -> Tuple[int, int, int]:
+            pre = max(0, c - cursor_width)
+            l1 = font.nwidth(t, pre)
+            l2 = cursor_font.nwidth(t[pre:], cursor_width) if cursor_width else 0
+            l3 = font.width(t[c:]) if 0 <= c < len(t) else 0
+            return l1, l2, l3
+
+        len_1, len_2, len_3 = measure(text, cursor)
+        cursor_w = max(cursor_w, len_2)
+
+        # Scroll right while the cursor is off the right edge
+        while len_1 + cursor_w > text_w and text:
+            indent += 1
+            text = text[1:]
+            cursor -= 1
+            len_1, len_2, len_3 = measure(text, cursor)
+
+        # Scroll back left to fill space when there is an indent
+        while indent > 0 and (len_1 <= 0 or len_1 + len_2 + len_3 < text_w):
+            indent -= 1
+            text = full_text[indent:]
+            cursor += 1
+            len_1, len_2, len_3 = measure(text, cursor)
+
+        # Keep the cursor a fixed distance from the right edge
+        limit = text_w - math.ceil(cursor_w * 1.5)
+        if len_1 > limit:
+            text_x += int(limit - len_1)
+
+        self.indent = indent
+
+        text_offset = font.offset()
+        cursor_offset = cursor_font.offset()
+        cursor_x = text_x + len_1
+        offset_y = self._char_offset_y + (((cursor_h // 2) - font.height()) // 2) - text_offset
+        offset_cursor_y = (
+            self._char_offset_y + (((cursor_h // 2) - cursor_font.height()) // 2) - cursor_offset
+        )
+
+        validchars = self._get_chars() or ""
+        content_h = bh - pt - pb
+
+        # Background clip
+        surface.push_clip(bx, by, bw, bh)
+        try:
+            if draw_layer and self._wheel_tile is not None and validchars:
+                self._wheel_tile.blit_centered(
+                    surface, cursor_x + cursor_w // 2, by + pt + content_h // 2, cursor_w, content_h
+                )
+            if draw_layer and self._bg_tile is not None:
+                self._bg_tile.blit_centered(surface, bx + bw // 2, text_y + text_h // 2, bw, text_h)
+            if draw_layer and self._cursor_tile is not None:
+                self._cursor_tile.blit_centered(
+                    surface, cursor_x + cursor_w // 2, text_cy, cursor_w, text_h
+                )
+        finally:
+            surface.pop_clip()
+
+        # Content clip
+        surface.push_clip(bx + pl, by + pt, bw - pl - pr, content_h)
+        try:
+            pre = max(0, cursor - cursor_width)
+            pre_text = text[:pre]
+            cur_text = text[pre : pre + cursor_width] if cursor_width else ""
+            post_text = text[cursor:] if 0 <= cursor < len(text) else ""
+
+            if draw_layer:
+                if self._is_sh:
+                    self._blit_text(font, self._sh, pre_text, surface, text_x + 1, text_y + offset_y + 1)
+                    self._blit_text(
+                        cursor_font, self._sh, cur_text, surface,
+                        cursor_x + (cursor_w - len_2) // 2 + 1, text_y + offset_cursor_y + 1,
+                    )
+                    self._blit_text(
+                        font, self._sh, post_text, surface, cursor_x + cursor_w + 1, text_y + offset_y + 1
+                    )
+                self._blit_text(font, self._fg, pre_text, surface, text_x, text_y + offset_y)
+                self._blit_text(
+                    cursor_font, self._cursor_color, cur_text, surface,
+                    cursor_x + (cursor_w - len_2) // 2, text_y + offset_cursor_y,
+                )
+                self._blit_text(font, self._fg, post_text, surface, cursor_x + cursor_w, text_y + offset_y)
+
+                if (cursor > len(text) or cursor == 0) and self._enter_tile is not None:
+                    self._enter_tile.blit_centered(surface, text_x + len_1 + cursor_w // 2, text_cy, 0, 0)
+
+            # Character wheel above and below the cursor (remote/scroll entry)
+            if draw_layer and validchars and wheel_font is not None:
+                n = len(validchars)
+
+                def idx_of(ch: str) -> int:
+                    i = validchars.find(ch)
+                    return i if i >= 0 else 0
+
+                if cursor > 1 and cursor > len(text) and len(text) >= 1:
+                    up = idx_of(text[cursor - 2]) - 1 if cursor - 2 < len(text) else -1
+                    down = up + 1
+                elif 1 <= cursor <= len(text):
+                    up = idx_of(text[cursor - 1]) - 1
+                    down = up + 2
+                else:
+                    up, down = -1, 0
+
+                rows = content_h // 2 // self._wheel_char_height
+                p = up
+                for i in range(1, rows + 1):
+                    ch = validchars[p % n]
+                    ox = (cursor_w - wheel_font.nwidth(ch, 1)) // 2
+                    self._blit_text(
+                        wheel_font, self._wh, ch, surface, cursor_x + ox,
+                        text_cy - (cursor_h // 2) - i * self._wheel_char_height
+                        + wheel_font.miny_char(ch) - self._wheel_char_offset_y,
+                    )
+                    p -= 1
+                p = down
+                for i in range(1, rows + 1):
+                    ch = validchars[p % n]
+                    ox = (cursor_w - wheel_font.nwidth(ch, 1)) // 2
+                    self._blit_text(
+                        wheel_font, self._wh, ch, surface, cursor_x + ox,
+                        text_cy + (cursor_h // 2) + (i - 1) * self._wheel_char_height,
+                    )
+                    p += 1
+
+            if draw_layer and self._wheel_mask_tile is not None and validchars:
+                self._wheel_mask_tile.blit_centered(
+                    surface, cursor_x + cursor_w // 2, by + pt + content_h // 2, cursor_w, content_h
+                )
+        finally:
+            surface.pop_clip()
 
     # ==================================================================
     # Factory class methods for value types

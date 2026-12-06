@@ -135,6 +135,7 @@ class SocketHttp(SocketTcp):
         "_http_recv_request",
         "_http_protocol",
         "_recv_body_buffer",
+        "_recv_leftover",
         "cached_ip",
     )
 
@@ -167,6 +168,9 @@ class SocketHttp(SocketTcp):
 
         # Buffer for leftover data between header and body parsing
         self._recv_body_buffer: bytes = b""
+        # Bytes read past the end of one response on a kept-alive /
+        # pipelined connection; they belong to the next response.
+        self._recv_leftover: bytes = b""
 
         # Cached IP address (for DNS bypass)
         self.cached_ip: Optional[str] = None
@@ -637,7 +641,8 @@ class SocketHttp(SocketTcp):
         log.debug("%s:t_recv_headers()", self)
 
         sock_self = self
-        recv_buffer = [b""]
+        recv_buffer = [self._recv_leftover]
+        self._recv_leftover = b""
         status_code = [None]
         status_line = [None]
         headers: Dict[str, str] = {}
@@ -679,6 +684,10 @@ class SocketHttp(SocketTcp):
                 sock_self.close(str(exc))
                 return None
 
+            return _parse_headers()
+
+        def _parse_headers() -> Optional[bool]:
+
             # Try to parse complete lines from buffer
             while True:
                 idx = recv_buffer[0].find(b"\r\n")
@@ -696,6 +705,10 @@ class SocketHttp(SocketTcp):
 
                 # Parse status line
                 if status_code[0] is None:
+                    # Tolerate stray empty lines before the status line
+                    # (e.g. the CRLF ending a previous chunked response).
+                    if line == "":
+                        continue
                     # e.g., "HTTP/1.1 200 OK"
                     parts = line.split(" ", 2)
                     if len(parts) >= 2 and parts[0].startswith("HTTP/"):
@@ -739,6 +752,11 @@ class SocketHttp(SocketTcp):
             return None
 
         self.t_add_read(_headers_pump, SOCKET_BODY_TIMEOUT)
+
+        # Data left over from the previous response may already hold the
+        # whole header block; select() will not report it as readable.
+        if recv_buffer[0]:
+            _parse_headers()
 
     def t_recv_response(self) -> None:
         """
@@ -823,6 +841,7 @@ class SocketHttp(SocketTcp):
         if connection_close:
             # Close the TCP socket but don't reset HTTP state
             SocketTcp.close(self)
+            self._recv_leftover = b""
 
         self._t_next_recv_state(True, "t_recv_complete")
 
@@ -842,6 +861,11 @@ class SocketHttp(SocketTcp):
 
         # Process any data we already have from header reading
         if initial_data:
+            if len(initial_data) > content_length:
+                # The header read also pulled in the start of the next
+                # response; keep it for t_recv_headers.
+                self._recv_leftover = initial_data[content_length:] + self._recv_leftover
+                initial_data = initial_data[:content_length]
             data_chunks.append(initial_data)
             remaining[0] -= len(initial_data)
 
@@ -1029,7 +1053,17 @@ class SocketHttp(SocketTcp):
                         return True
 
                     if chunk_size == 0:
-                        # Last chunk — done
+                        # Last chunk.  Consume the optional trailers and
+                        # the final CRLF, and keep anything after it for
+                        # the next response on this connection.
+                        if buf[0].startswith(b"\r\n"):
+                            buf[0] = buf[0][2:]
+                        else:
+                            end = buf[0].find(b"\r\n\r\n")
+                            if end != -1:
+                                buf[0] = buf[0][end + 4 :]
+                        sock_self._recv_leftover = buf[0] + sock_self._recv_leftover
+                        buf[0] = b""
                         if sink_mode == "jive-concat":
                             sock_self._deliver_to_sink(sink_mode, data_chunks, None)
                         else:
@@ -1165,6 +1199,8 @@ class SocketHttp(SocketTcp):
 
         # Close the underlying TCP socket
         SocketTcp.close(self, err)
+        self._recv_leftover = b""
+        self._recv_body_buffer = b""
 
         # Capture and clear in-flight requests
         error_send_request = self._http_send_request

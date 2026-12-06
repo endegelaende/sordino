@@ -468,8 +468,9 @@ class Surface:
                 pygame.Rect(
                     self._ox(x1),
                     self._oy(y1),
-                    x2 - x1,
-                    y2 - y1,
+                    # SDL_gfx corners are inclusive: (x2, y2) is painted.
+                    x2 - x1 + 1,
+                    y2 - y1 + 1,
                 ),
                 _rgba_to_tuple(color),
             )
@@ -484,8 +485,9 @@ class Surface:
                 pygame.Rect(
                     self._ox(x1),
                     self._oy(y1),
-                    x2 - x1,
-                    y2 - y1,
+                    # SDL_gfx corners are inclusive: (x2, y2) is painted.
+                    x2 - x1 + 1,
+                    y2 - y1 + 1,
                 ),
                 _rgba_to_tuple(color),
             )

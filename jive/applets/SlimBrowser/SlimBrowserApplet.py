@@ -574,12 +574,20 @@ class SlimBrowserApplet(Applet):
         """Actually push the step and show the window."""
         self._push_step(step)
         window = step.get("window")
-        menu = step.get("menu")
+        # A text-above-list response shows a SimpleMenu overlay in place
+        # of the (hidden) step menu; that is what should get focus.
+        menu = step.get("simpleMenu") or step.get("menu")
         if window is not None:
             if hasattr(window, "check_layout"):
                 window.check_layout()
             if hasattr(window, "show"):
                 window.show(None)
+            # Only focus the menu if it is still part of the window: a
+            # text-only response (lyrics, bio, review) replaces it with a
+            # Textarea, and focusing the detached menu would swallow the
+            # "back" action so the window could never be closed.
+            if menu is not None and getattr(menu, "parent", None) is not window:
+                menu = None
             if menu is not None and hasattr(window, "focusWidget"):
                 window.focusWidget(menu)
             elif menu is not None and hasattr(window, "focus_widget"):
@@ -1331,12 +1339,25 @@ class SlimBrowserApplet(Applet):
                 and data.get("count") is not None
                 and int(data["count"]) == 0
             ):
-                # Handle textarea-only case
-                if step.get("window") and data.get("window", {}).get("textarea"):
+                # Handle textarea-only case (e.g. lyrics, artist bio,
+                # album review): replace the empty menu with the text.
+                textarea_text = self._window_textarea_text(data)
+                if step.get("window") and textarea_text is not None:
                     menu = step.get("menu")
                     window = step["window"]
                     if menu is not None and hasattr(window, "removeWidget"):
                         window.removeWidget(menu)
+                    try:
+                        from jive.ui.textarea import Textarea
+
+                        window.addWidget(Textarea("text", textarea_text))
+                    except ImportError:
+                        log.info("_browse_sink: Textarea not available")
+                    self._apply_window_title(step, data)
+                loaded = step.get("loaded")
+                if loaded is not None:
+                    loaded()
+                    step["loaded"] = None
                 return
 
             # Normal menu processing
@@ -1354,6 +1375,13 @@ class SlimBrowserApplet(Applet):
                             data_window["windowStyle"] = "play_list"
 
                 self._step_set_menu_items(step, data)
+
+                # Window title and textarea header sent by the server
+                # (Lua: "update the window properties" block).
+                self._apply_window_title(step, data)
+                textarea_text = self._window_textarea_text(data)
+                if textarea_text is not None and not step.get("simpleMenu"):
+                    self._add_textarea_overlay(step, data, textarea_text)
 
             # NOW call loaded callback — the browse window has already
             # been populated, and _do_push_and_show() will force a
@@ -1401,6 +1429,96 @@ class SlimBrowserApplet(Applet):
         else:
             if err:
                 log.error(err)
+
+    def _window_textarea_text(self, data: Optional[Dict[str, Any]]) -> Optional[str]:
+        """Return the server-sent ``window.textarea`` text, if any.
+
+        Mirrors the Lua handling of ``data.window.textarea`` /
+        ``textareaToken`` (falling back to ``base.window``), including the
+        conversion of literal ``\\n`` sequences to newlines.
+        """
+        if not data:
+            return None
+        win = data.get("window")
+        if not isinstance(win, dict):
+            win = _safe_deref(data, "base", "window")
+        if not isinstance(win, dict):
+            return None
+        text = win.get("textarea")
+        if not text and win.get("textareaToken"):
+            text = self._str(str(win["textareaToken"]))
+        if not text:
+            return None
+        return str(text).replace("\\n", "\n")
+
+    def _add_textarea_overlay(
+        self, step: Dict[str, Any], data: Dict[str, Any], text: str
+    ) -> None:
+        """Show server text above a list of items (e.g. bio or review + links).
+
+        Port of the Lua "SimpleMenu overlay": the DB-backed step menu
+        cannot carry a header widget, so it is hidden and replaced on
+        screen by a SimpleMenu with the same items and the text as its
+        header.  Selecting an item forwards to the hidden step menu so
+        the normal action handling still applies.
+        """
+        window = step.get("window")
+        menu = step.get("menu")
+        if window is None or menu is None:
+            return
+        item_loop = data.get("item_loop") or []
+        max_items = 100
+        if len(item_loop) > max_items:
+            log.warning("item_loop exceeds max items, not showing textarea: %d", len(item_loop))
+            return
+        try:
+            from jive.ui.constants import EVENT_ACTION
+            from jive.ui.event import Event
+            from jive.ui.simplemenu import SimpleMenu
+            from jive.ui.textarea import Textarea
+        except ImportError:
+            log.info("_add_textarea_overlay: UI widgets not available")
+            return
+
+        if hasattr(menu, "setStyle"):
+            menu.setStyle("menu_hidden")
+
+        overlay = SimpleMenu("menu")
+        step["simpleMenu"] = overlay
+        offset = int(data.get("offset") or 0)
+
+        for i, entry in enumerate(item_loop):
+            if not isinstance(entry, dict) or not entry.get("text"):
+                continue
+            db_index = offset + i + 1  # DB indices are 1-based
+
+            def _select(event: Any = None, menu_item: Any = None, idx: int = db_index) -> int:
+                return self._browse_menu_listener(
+                    menu, step, None, idx, Event(int(EVENT_ACTION))
+                )
+
+            overlay.addItem({"text": entry["text"], "sound": "WINDOWSHOW", "callback": _select})
+
+        window.addWidget(overlay)
+        overlay.setHeaderWidget(Textarea("help_text", text))
+
+    def _apply_window_title(self, step: Dict[str, Any], data: Dict[str, Any]) -> None:
+        """Apply a server-sent window title (``window.text`` or ``title``)."""
+        window = step.get("window")
+        if window is None:
+            return
+        if hasattr(window, "isContextMenu") and window.isContextMenu():
+            return
+        win = data.get("window")
+        if not isinstance(win, dict):
+            win = _safe_deref(data, "base", "window")
+        title = None
+        if isinstance(win, dict) and win.get("text"):
+            title = win["text"]
+        elif data.get("title"):
+            title = data["title"]
+        if title and hasattr(window, "setTitle"):
+            window.setTitle(str(title))
 
     # ==================================================================
     # Render slider
@@ -1736,7 +1854,34 @@ class SlimBrowserApplet(Applet):
             window = _WindowStub(window_spec)  # type: ignore[assignment]
 
         menu = None
-        if item is None or not item.get("input") or item.get("_inputDone"):
+        title_widget_complete = False
+        if item is not None and item.get("input") and not item.get("_inputDone"):
+            # The item asks for text input (e.g. a plugin "Search" entry):
+            # build the keyboard window.  Mirrors the Lua _newDestination
+            # branch that calls _browseInput.
+            input_spec = item["input"]
+            time_format: Optional[str] = None
+            if isinstance(input_spec, dict) and input_spec.get("_inputStyle") == "time":
+                time_format = "24"
+                window_style = "input_time_24h"
+            else:
+                window_style = "input"
+            if window is not None and hasattr(window, "setStyle"):
+                window.setStyle(window_style)
+
+            if isinstance(input_spec, list):
+                # multiple inputs
+                for i, spec in enumerate(input_spec):
+                    title_widget_complete = self._browse_input(
+                        window, item, db, spec, i == len(input_spec) - 1, time_format
+                    )
+            elif isinstance(input_spec, dict):
+                title_widget_complete = self._browse_input(
+                    window, item, db, input_spec, True, time_format
+                )
+            else:
+                log.warning("_new_destination: unexpected input spec %r", input_spec)
+        else:
             # Create a Menu for browsing
             try:
                 from jive.ui.menu import Menu
@@ -1762,8 +1907,8 @@ class SlimBrowserApplet(Applet):
             data=data,
         )
 
-        # Set title widget
-        if not window_spec.get("isContextMenu") and window is not None:
+        # Set title widget (unless _browse_input already built one)
+        if not window_spec.get("isContextMenu") and window is not None and not title_widget_complete:
             title_widget = self._decorated_label(
                 None, "title", window_spec, step, False
             )
@@ -3292,6 +3437,14 @@ class SlimBrowserApplet(Applet):
             self._go_menu_table_item("settingsAlarm")
             return EVENT_CONSUME
 
+        def _go_current_track_info_action(*args: Any) -> int:
+            # Track info / music information window (Lua _goCurrentTrackInfoAction).
+            # The server's "contextmenu menu:track" response carries the
+            # song details plus plugin entries such as artist bio,
+            # album review and lyrics.
+            self.show_current_track()
+            return EVENT_CONSUME
+
         return {
             "go_now_playing": _go_now_playing_action,
             "go_now_playing_or_playlist": _go_now_playing_action,
@@ -3313,6 +3466,7 @@ class SlimBrowserApplet(Applet):
             "sleep": _sleep_action,
             "quit": _quit_action,
             "go_search": _go_search_action,
+            "go_current_track_info": _go_current_track_info_action,
             "go_music_library": _go_music_library_action,
             "go_favorites": _go_favorites_action,
             "go_playlists": _go_playlists_action,

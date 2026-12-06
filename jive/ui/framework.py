@@ -28,6 +28,7 @@ License: BSD-3-Clause
 from __future__ import annotations
 
 import math
+import os
 import time
 from collections import deque
 from typing import (
@@ -94,6 +95,7 @@ from jive.ui.constants import (
 from jive.ui.event import Event
 from jive.ui.task import Task
 from jive.ui.timer import Timer
+
 from jive.utils.log import logger
 
 if TYPE_CHECKING:
@@ -109,6 +111,30 @@ log = logger("jivelite.ui")
 # ---------------------------------------------------------------------------
 
 _startup_time_ns: int = time.monotonic_ns()
+
+
+# Mouse pointer auto-hide delay in ms (Lua/C POINTER_TIMEOUT)
+POINTER_TIMEOUT = 20000
+
+
+def _lua_priority(priority: Any) -> int:
+    """Map a Lua-style listener priority to an int.
+
+    Framework.lua: ``nil``/``true`` -> -1 (global, before the window) and
+    ``false`` -> 1 (unused, after the window).  Python's ``False == 0``
+    used to land in the global list, so SlimBrowser's global actions
+    (registered with ``false``) ran before every window and swallowed
+    actions the window should handle -- e.g. "go_now_playing" on the
+    Now Playing screen, which cycles its views.
+    """
+    if priority is None or priority is True:
+        return -1
+    if priority is False:
+        return 1
+    try:
+        return int(priority)
+    except (TypeError, ValueError):
+        return 0
 
 
 def _get_ticks() -> int:
@@ -259,6 +285,12 @@ class Framework:
         # When False, update_screen() skips rendering (nothing changed).
         self._screen_dirty: bool = True
 
+        # Mouse pointer: hidden by default, shown on movement and hidden
+        # again after POINTER_TIMEOUT (as in jive_framework.c).  Set
+        # JIVE_NOCURSOR=1 to never show it, e.g. on a touchscreen.
+        self._pointer_enable: bool = not os.environ.get("JIVE_NOCURSOR")
+        self._pointer_timeout: int = 0
+
     # ==================================================================
     # Initialisation / Shutdown
     # ==================================================================
@@ -289,6 +321,7 @@ class Framework:
 
         pg_screen = pygame.display.set_mode((width, height), flags)
         pygame.display.set_caption(title)
+        pygame.mouse.set_visible(False)
 
         # Replace the default pygame snake icon with our app icon
         self._set_window_icon()
@@ -395,6 +428,8 @@ class Framework:
             flags |= pygame.FULLSCREEN
 
         pg_screen = pygame.display.set_mode((width, height), flags)
+        pygame.mouse.set_visible(False)
+        self._pointer_timeout = 0
 
         from jive.ui.surface import Surface
 
@@ -623,6 +658,7 @@ class Framework:
         Returns a handle for ``remove_listener``.
         """
         handle: ListenerHandle = [mask, listener]
+        priority = _lua_priority(priority)
         if priority > 0:
             # Positive priority → unused listeners (after widgets)
             self._unused_listeners.append(handle)
@@ -1333,6 +1369,11 @@ class Framework:
         """
         now = _get_ticks()
 
+        # Hide the pointer again once the mouse has been idle
+        if self._pointer_timeout and self._pointer_timeout < now:
+            pygame.mouse.set_visible(False)
+            self._pointer_timeout = 0
+
         for pg_event in pygame.event.get():
             if pg_event.type == pygame.QUIT:
                 self.push_event(Event(int(EVENT_QUIT), ticks=now))
@@ -1429,6 +1470,9 @@ class Framework:
 
             elif pg_event.type == pygame.MOUSEMOTION:
                 self._most_recent_input_type = "mouse"
+                if self._pointer_enable and self._pointer_timeout == 0:
+                    pygame.mouse.set_visible(True)
+                self._pointer_timeout = now + POINTER_TIMEOUT
                 x, y = pg_event.pos
                 if pg_event.buttons[0]:
                     self.push_event(Event(int(EVENT_MOUSE_DRAG), x=x, y=y, ticks=now))
@@ -1704,8 +1748,9 @@ class Framework:
         Lua calling convention — and delegate to
         :meth:`add_action_listener`.
         """
-        # Lua ``false`` maps to Python ``False`` which is int 0.
-        int_priority = int(priority) if isinstance(priority, (int, float)) else 0
+        # Lua ``false`` means "after the window" (priority 1), not 0;
+        # see _lua_priority.
+        int_priority = _lua_priority(priority)
 
         def _wrapped(event: Event) -> int:
             result = listener(obj, event)
